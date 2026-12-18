@@ -28,3 +28,14 @@ dist/
 
 
 #
+
+# MLflow tracking data
+mlruns/
+mlflow.db
+
+# macOS metadata
+._*
+.DS_Store
+
+# Coverage
+.coverage

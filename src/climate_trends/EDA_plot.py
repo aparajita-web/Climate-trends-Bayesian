@@ -1,13 +1,12 @@
+"""Exploratory plots of a city's monthly temperature series.
 
-import numpy as np
+Each plot is saved twice: a static PNG (plot_*) and an interactive Plotly
+HTML file for the Streamlit app (plot_*_int).
+"""
+
 import matplotlib.pyplot as plt
-import sys
-import xarray
-sys.path.append("../src/climate_trends/")
-
-import load as ld
-import xarray as xr
-import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 from statsmodels.tsa.seasonal import STL
 
 
@@ -62,7 +61,8 @@ def plot_anomaly_trend(t2m_p,output_path):
     anomaly_yearly = anomaly_p.resample(valid_time="1YE").mean()
     plt.figure(figsize=(12,5))
 
-    plt.plot(anomaly_yearly["valid_time"], anomaly_yearly, marker="o",label="Averaged over 1Y ",color='darkblue',alpha=0.5)
+    plt.plot(anomaly_yearly["valid_time"], anomaly_yearly, marker="o", label="Averaged over 1Y ",
+             color='darkblue', alpha=0.5)
     plt.plot(anomaly_5yearly["valid_time"], anomaly_5yearly, marker="o",label="Averaged over 5Y",color='red')
     plt.axhline(0, color="black", linestyle="--")
     plt.legend()
@@ -106,8 +106,6 @@ def plot_stl_decomposition(t2m_p,output_path):
     
 ###########################################################################################
 #### Generate Interactive plots for dash board ############################################################
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 
 ## define the dasboard theme #######
 ##### define the colors

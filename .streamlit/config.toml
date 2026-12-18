@@ -1,0 +1,21 @@
+# Dashboard theme: graphite and amber, near-black page, dark grey cards, amber accent
+# The same colours are in COLORS in app/app_components/styles.py
+
+[theme]
+base = "dark"
+primaryColor = "#F2A33A"
+backgroundColor = "#16181D"
+secondaryBackgroundColor = "#22252C"
+textColor = "#ECEDEE"
+linkColor = "#F2B865"
+borderColor = "#2E323B"
+font = "Geist:https://fonts.googleapis.com/css2?family=Geist:wght@400..600&display=swap"
+headingFont = "Bricolage Grotesque:https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..700&display=swap"
+codeFont = "Geist Mono:https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400..500&display=swap"
+headingFontWeights = 650
+baseRadius = "10px"
+metricValueFontSize = "1.6rem"
+chartCategoricalColors = ["#338CED", "#E76624", "#00A888"]
+
+[client]
+toolbarMode = "viewer"

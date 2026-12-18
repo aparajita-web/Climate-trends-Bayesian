@@ -1,0 +1,76 @@
+# Updates the data and the forecasts every month, without anyone running anything.
+#
+# On the 8th of each month (and whenever started by hand from the Actions tab):
+#   1. downloads the new ERA5 months for each city,
+#   2. reruns the trends and next-month forecasts,
+#   3. commits the new data and output files, so the Streamlit app shows them.
+# The MLflow database of the run is kept as a downloadable artifact for 90 days.
+#
+# Needs one repository secret: CDSAPI_KEY (your Climate Data Store API key).
+name: Monthly forecast update
+
+on:
+  schedule:
+    - cron: "0 6 8 * *"    # 06:00 UTC on the 8th of every month
+  workflow_dispatch:
+
+permissions:
+  contents: write    # to commit the updated files
+
+concurrency: monthly-update
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      CITIES: "Paris Berlin Hanoi Kolkata"
+      CDSAPI_URL: https://cds.climate.copernicus.eu/api
+      CDSAPI_KEY: ${{ secrets.CDSAPI_KEY }}
+      MLFLOW_TRACKING_URI: sqlite:///mlflow.db
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install the package
+        run: pip install -e .
+
+      - name: Run the pipeline for each city
+        run: |
+          failed=""
+          for city in $CITIES; do
+            echo "::group::${city}"
+            climate-trends "config_${city}" || failed="${failed} ${city}"
+            echo "::endgroup::"
+          done
+          echo "FAILED_CITIES=${failed}" >> "$GITHUB_ENV"
+
+      - name: Commit the new data and forecasts
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/raw output
+          if git diff --cached --quiet; then
+            echo "Nothing changed"
+          else
+            git commit -m "Monthly update: forecasts for $(cut -d, -f1 output/Paris/forecast_next_month.csv | tail -1)"
+            git push
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mlflow-${{ github.run_id }}
+          path: mlflow.db
+          retention-days: 90
+
+      - name: Fail if any city failed
+        if: env.FAILED_CITIES != ''
+        run: |
+          echo "Pipeline failed for:${FAILED_CITIES}"
+          exit 1

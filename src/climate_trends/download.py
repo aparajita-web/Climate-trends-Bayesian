@@ -1,9 +1,16 @@
+"""Download ERA5 monthly 2 m temperature from the Copernicus Climate Data Store (CDS).
 
-import os
+download_era5 gets a full period once; update_era5 adds only the months missing
+from an existing NetCDF file. Both need CDS credentials (~/.cdsapirc, or the
+CDSAPI_URL and CDSAPI_KEY environment variables).
+"""
+
 from pathlib import Path
+
 import cdsapi
 import numpy as np
 import pandas as pd
+import xarray as xr
 
 
 def download_era5(variable, years, area, output_path,overwrite=False):
@@ -54,13 +61,9 @@ def download_era5(variable, years, area, output_path,overwrite=False):
     return output_path
     
     
-from pathlib import Path
-import pandas as pd
-import xarray as xr
-import cdsapi
 
 
-def update_era5(variable, area, output_path):
+def update_era5(variable, area, output_path, today=None):
     """
     Update an existing ERA5 monthly dataset with missing months.
 
@@ -81,6 +84,9 @@ def update_era5(variable, area, output_path):
 
     output_path : str or Path
         Existing ERA5 NetCDF file.
+
+    today : date-like, optional
+        Date to treat as today (default: the real date).
     """
 
     output_path = Path(output_path)
@@ -108,7 +114,7 @@ def update_era5(variable, area, output_path):
     # 2. Determine latest available complete month
     # --------------------------------------------------
 
-    current_date = pd.Timestamp.today()
+    current_date = pd.Timestamp(today) if today is not None else pd.Timestamp.today()
 
     # Last day of the previous month
     latest_available_month = (

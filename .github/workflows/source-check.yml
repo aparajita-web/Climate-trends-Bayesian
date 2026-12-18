@@ -1,0 +1,25 @@
+# Weekly check that the Open-Meteo service still answers and still matches
+# the Copernicus CDS data stored in the repository (one small request).
+name: Data source check
+
+on:
+  schedule:
+    - cron: "0 5 * * 1"    # 05:00 UTC every Monday
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install the package with test tools
+        run: pip install -e ".[dev]"
+
+      - name: Compare Open-Meteo with the stored CDS data
+        run: pytest -m online

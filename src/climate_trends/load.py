@@ -9,7 +9,7 @@ Supports:
 """
 
 import os
-from typing import List, Optional, Union
+from typing import List, Optional
 
 import xarray as xr
 import pandas as pd
@@ -38,7 +38,7 @@ def dataset_to_series(ds, variable_name):
     return ds[variable_name].to_dataframe().reset_index()
 
 def dataframe_to_parquet(df, output_file):
-    df.to_parquet(output_file, index=False);
+    df.to_parquet(output_file, index=False)
     print(f"Saved parquet file: {output_file}")
 
 

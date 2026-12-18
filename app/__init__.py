@@ -1,0 +1,1 @@
+"""Decadal Streamlit dashboard."""

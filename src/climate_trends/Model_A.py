@@ -1,101 +1,82 @@
+"""Estimate how fast a city is warming with a Bayesian trend model.
 
+Takes the monthly 2 m temperature series of one city (°C) and builds two
+yearly series from complete years only: the annual mean (seasonal cycle
+removed) and the warmest month of each year. For each series it fits a
+straight line with year-to-year correlation (AR(1) residuals), sampled with
+emcee.
 
-import os
+For each series it saves, as CSV files: the posterior summary (68% and 95%
+intervals), R-hat, ESS and a prior-sensitivity check; and, as PNG plots:
+the chains, the corner plot and a posterior predictive check. It returns a
+result dictionary (params, metrics, artifacts) for MLflow.
+
+The file also keeps a monthly model with seasonal harmonics, used in
+notebooks/02_Model_A.ipynb.
+"""
+
 import numpy as np
 import matplotlib.pyplot as plt
-import sys
-import xarray
-import xarray as xr
 import pandas as pd
 import emcee
 import corner
-
 import arviz as az
+from statsmodels.tsa.seasonal import STL
 
+
+# Sampler settings
+N_WALKERS = 32
+N_STEPS = 10000
+BURN_IN = 2000
+THIN = 10
+SEED = 0
+
+# Prior widths (standard deviations) on the standardised time axis;
+# psi = 0.5 keeps phi = tanh(psi) mostly between -0.76 and 0.76
+PRIOR_SD = {"beta0": 10.0, "beta1": 2.0, "psi": 0.5, "sigma": 2.0}
+
+# Wider trend prior for the prior-sensitivity check
+WIDE_PRIOR_SD = {**PRIOR_SD, "beta1": 10.0}
+
+PARAMETERS = ["beta0", "beta1", "psi", "sigma"]
+
+
+# The model
 
 def climate_model(theta, t):
-
+    """Straight line: beta0 + beta1 * t."""
     beta0, beta1, psi, sigma = theta
-
-    phi=np.tanh(psi)
-    model = (beta0 + beta1 * t )
-
-    return model
+    return beta0 + beta1 * t
 
 
-def log_prior(theta):
-
-    beta0, beta1, psi, sigma = theta
-
-    # sigma must remain positive
-    if sigma <= 0:
+def log_prior(theta, prior_sd=PRIOR_SD):
+    """Gaussian priors centred on zero; sigma must be positive."""
+    if theta[3] <= 0:
         return -np.inf
+    return -0.5 * sum((value / prior_sd[name]) ** 2 for name, value in zip(PARAMETERS, theta))
 
-    lp = 0.0
-
-    # Intercept prior
-    lp += -0.5 * (beta0 / 10.0)**2
-
-    # Trend prior
-    # Assumes standardized time axis
-    lp += -0.5 * (beta1 / 0.3)**2
-
-   
-  
-    # prior on tanh(psi parameters)
-    lp += -0.5 * (psi / 0.3)**2
-
-    # Weakly informative prior on sigma
-    lp += -0.5 * (sigma / 2.0)**2
-
-    return lp
-    
-
-##########################################
-# AR(1) LOG-LIKELIHOOD
-############################################
 
 def log_likelihood(theta, t, y):
-
+    """AR(1) likelihood: each year's residual depends on the year before,
+    with phi = tanh(psi) so that phi stays between -1 and 1."""
     beta0, beta1, psi, sigma = theta
-    phi=np.tanh(psi)
-    
-    # Deterministic model
-    model = climate_model(theta, t)
+    phi = np.tanh(psi)
 
-    # Residuals
-    r = y - model
-
-    # AR(1) residuals
+    r = y - climate_model(theta, t)
     ar_resid = r[1:] - phi * r[:-1]
 
-    loglike = -0.5 * np.sum(
-        (ar_resid / sigma)**2
-        + np.log(2*np.pi*sigma**2)
-    )
+    return -0.5 * np.sum((ar_resid / sigma) ** 2 + np.log(2 * np.pi * sigma ** 2))
 
-    return loglike
 
-# ==========================================================
-# POSTERIOR
-# ==========================================================
-
-def log_probability(theta, t, y):
-
-    lp = log_prior(theta)
-
+def log_probability(theta, t, y, prior_sd=PRIOR_SD):
+    """Log prior plus log likelihood."""
+    lp = log_prior(theta, prior_sd)
     if not np.isfinite(lp):
         return -np.inf
-
     return lp + log_likelihood(theta, t, y)
 
 
-#####################################################################
-# Climate model with harmonics
-#####################################################################
-
-
-
+# Monthly model with seasonal harmonics (used in notebooks/02_Model_A.ipynb)
 
 def climate_model_harmonics(theta, t_trend, t_harmonic, nharm):
 
@@ -106,12 +87,6 @@ def climate_model_harmonics(theta, t_trend, t_harmonic, nharm):
     a = theta[2:2+nharm]
     b = theta[2+nharm:2+2*nharm]
 
-    psi   = theta[-2]
-    sigma = theta[-1]
-
-    phi = np.tanh(psi)
-
-    
     model = beta0 + beta1 * t_trend
 
     # Harmonic seasonal terms
@@ -124,10 +99,6 @@ def climate_model_harmonics(theta, t_trend, t_harmonic, nharm):
 
     return model
 
-
-# ==========================================================
-# PRIORS
-# ==========================================================
 
 def log_prior_harmonics(theta, nharm):
 
@@ -168,10 +139,6 @@ def log_prior_harmonics(theta, nharm):
     return lp
 
 
-# ==========================================================
-# AR(1) LOG-LIKELIHOOD
-# ==========================================================
-
 def log_likelihood_harmonics(theta, t_trend, t_harmonic, y, nharm):
 
     psi   = theta[-2]
@@ -201,10 +168,6 @@ def log_likelihood_harmonics(theta, t_trend, t_harmonic, y, nharm):
     return loglike
 
 
-# ==========================================================
-# POSTERIOR
-# ==========================================================
-
 def log_probability_harmonics(theta,
                     t_trend,
                     t_harmonic,
@@ -225,162 +188,148 @@ def log_probability_harmonics(theta,
     )
 
 
-def run_Bayesian(time_norm,t2m_trend_values,output_dir,run_name):
-    ## Define the number of walkers and initial parameters
-    ndim = 4
-    nwalkers = 32
+# Prepare the yearly series
 
-    initial = np.array([
-        t2m_trend_values.mean(),   # beta0
-        0.01,          # beta1
-        0.5,           # psi
-        2.0            # sigma
-    ])
+def yearly_series(t2m):
+    """Annual mean (seasonal cycle removed) and warmest month of each year,
+    for complete years only (12 months)."""
+    series = t2m.to_series().dropna().sort_index()
+    seasonal = STL(series, period=12, robust=True).fit().seasonal
 
-    # Initialize walkers
-    pos = initial + 1e-4 * np.random.randn(nwalkers, ndim)
+    yearly = pd.DataFrame({
+        "annual_mean": (series - seasonal).groupby(series.index.year).mean(),
+        "warmest_month": series.groupby(series.index.year).max(),
+        "n_months": series.groupby(series.index.year).size(),
+    })
 
-    ## Run the Sampler
+    incomplete = yearly.index[yearly["n_months"] < 12].tolist()
+    if incomplete:
+        print(f"Leaving out incomplete year(s) {incomplete} from the trend")
+    return yearly[yearly["n_months"] == 12].drop(columns="n_months")
 
-    sampler = emcee.EnsembleSampler(
-        nwalkers,
-        ndim,
-        log_probability,
-        args=(time_norm, t2m_trend_values)
-    )
 
-    sampler.run_mcmc(pos, 10000, progress=True)
+# Sample the posterior
 
-    ## Extract samples
+def sample_posterior(t, y, prior_sd=PRIOR_SD):
+    """Run emcee from a fixed seed and return the sampler."""
+    rng = np.random.default_rng(SEED)
+    initial = np.array([y.mean(), 0.01, 0.5, 2.0])
+    pos = initial + 1e-4 * rng.standard_normal((N_WALKERS, len(PARAMETERS)))
 
-    samples = sampler.get_chain(
-        discard=2000,
-        thin=10,
-        flat=True
-    )
+    sampler = emcee.EnsembleSampler(N_WALKERS, len(PARAMETERS), log_probability, args=(t, y, prior_sd))
+    sampler.random_state = np.random.RandomState(SEED).get_state()
+    sampler.run_mcmc(pos, N_STEPS, progress=True)
+    return sampler
 
-    ## Parameter estimates from chain
 
-    labels = [
-        "beta0",
-        "beta1",
-        "psi",
-        "sigma"
-    ]
-    
+def run_Bayesian(years, y, output_dir, run_name):
+    """Fit the trend model to one yearly series and save the results.
 
-    posterior_results = []
+    years: calendar years; y: one value per year (°C).
+    The trend is reported in °C per decade.
+    """
+    years = np.asarray(years, dtype=float)
+    y = np.asarray(y, dtype=float)
+    t = (years - years.mean()) / years.std()
+    to_decade = 10 / years.std()    # slope per standardised unit -> °C per decade
 
-    for i, label in enumerate(labels):
+    sampler = sample_posterior(t, y)
+    samples = sampler.get_chain(discard=BURN_IN, thin=THIN, flat=True)
 
-        q16, q50, q84 = np.percentile(
-            samples[:, i],
-            [16, 50, 84]
-        )
+    # Posterior summary with 68% and 95% intervals
+    rows = []
+    for i, name in enumerate(PARAMETERS):
+        q025, q16, q50, q84, q975 = np.percentile(samples[:, i], [2.5, 16, 50, 84, 97.5])
+        rows.append({"Parameter": name, "Median": q50, "Lower_68CI": q16, "Upper_68CI": q84,
+                     "Minus_Error": q50 - q16, "Plus_Error": q84 - q50,
+                     "Lower_95CI": q025, "Upper_95CI": q975})
+    posterior_df = pd.DataFrame(rows)
+    posterior_df.to_csv(output_dir + run_name + "posterior_values.csv", index=False)
 
-        posterior_results.append({
-            "Parameter": label,
-            "Median": q50,
-            "Lower_68CI": q16,
-            "Upper_68CI": q84,
-            "Minus_Error": q50 - q16,
-            "Plus_Error": q84 - q50
-        })
+    # Diagnostics after burn-in: R-hat across walkers, ESS from the autocorrelation time
+    chain = sampler.get_chain(discard=BURN_IN)    # steps x walkers x parameters
+    tau = sampler.get_autocorr_time(discard=BURN_IN, tol=0)
+    rhat = [float(az.rhat(chain[:, :, i].T)) for i in range(len(PARAMETERS))]
+    ess = N_WALKERS * (N_STEPS - BURN_IN) / tau
+    pd.DataFrame({"Parameter": PARAMETERS, "Rhat": rhat}).to_csv(output_dir + run_name + "rhat.csv", index=False)
+    pd.DataFrame({"Parameter": PARAMETERS, "ESS": ess}).to_csv(output_dir + run_name + "ess.csv", index=False)
 
-    # Convert to DataFrame
-    posterior_df = pd.DataFrame(posterior_results)
+    # Prior sensitivity: the same fit with a much wider trend prior
+    wide = sample_posterior(t, y, WIDE_PRIOR_SD)
+    wide_trend = np.median(wide.get_chain(discard=BURN_IN, thin=THIN, flat=True)[:, 1]) * to_decade
+    trend = posterior_df.set_index("Parameter").loc["beta1"] * to_decade
+    pd.DataFrame({
+        "Prior": [f"beta1 ~ N(0, {PRIOR_SD['beta1']:g})", f"beta1 ~ N(0, {WIDE_PRIOR_SD['beta1']:g})"],
+        "Trend_C_per_decade": [trend["Median"], wide_trend],
+    }).to_csv(output_dir + run_name + "prior_sensitivity.csv", index=False)
 
-  
-
-    # Save
-    csv_filename=output_dir+run_name+"posterior_values.csv"
-    posterior_df.to_csv(
-        csv_filename,
-        index=False
-    )
-    #### Plot Sample chains ########################
-    schainplot_name=output_dir+run_name+"sample_chain_plot.png"
-    chains = sampler.get_chain()
-
-    fig, axes = plt.subplots(ndim, figsize=(10,12), sharex=True)
-
-    for i in range(ndim):
-
-        axes[i].plot(chains[:, :, i], alpha=0.5)
-
-        axes[i].set_ylabel(labels[i])
-
+    # Plot the chains
+    full_chain = sampler.get_chain()
+    fig, axes = plt.subplots(len(PARAMETERS), figsize=(10, 12), sharex=True)
+    for i, name in enumerate(PARAMETERS):
+        axes[i].plot(full_chain[:, :, i], alpha=0.5)
+        axes[i].axvline(BURN_IN, color="black", linestyle="dashed")
+        axes[i].set_ylabel(name)
     axes[-1].set_xlabel("Step")
+    fig.tight_layout()
+    fig.savefig(output_dir + run_name + "sample_chain_plot.png")
+    plt.close(fig)
 
-    plt.tight_layout()
-    plt.savefig(schainplot_name)
-    ##### Convergence Checks #########################
-    idata = az.from_emcee(
-        sampler,
-        var_names=[
-            "beta0",
-            "beta1",
-            "phi",
-            "sigma"
-        ]
-    )
+    # Corner plot, with psi converted to phi
+    corner_samples = samples.copy()
+    corner_samples[:, 2] = np.tanh(corner_samples[:, 2])
+    fig = corner.corner(corner_samples, labels=[r"$\beta_0$", r"$\beta_1$", r"$\phi$", r"$\sigma$"],
+                        show_titles=True, title_fmt=".3f", quantiles=[0.16, 0.5, 0.84])
+    fig.savefig(output_dir + run_name + "corner_plot.png")
+    plt.close(fig)
 
-    # Compute diagnostics
-    rhat = az.rhat(idata)
-    ess = az.ess(idata)
-    print(type(rhat))
-    print(rhat)
-    print(rhat.dims)
-    print(rhat.data_vars)
- 	
-    # Convert to DataFrames
-    #rhat_df = rhat.to_dataframe().reset_index()
-    #ess_df = ess.to_dataframe().reset_index()
-    
-    def dataset_to_dataframe(ds, value_name):
-	    return pd.DataFrame({
-		"Parameter": list(ds.data_vars),
-		value_name: [ds[var].item() for var in ds.data_vars],
-	    })
+    # Posterior predictive check: simulate series from the posterior and compare with the data
+    rng = np.random.default_rng(SEED)
+    draws = samples[rng.choice(len(samples), size=500, replace=False)]
+    simulated = np.empty((len(draws), len(y)))
+    for k, (beta0, beta1, psi, sigma) in enumerate(draws):
+        phi = np.tanh(psi)
+        r = np.empty(len(y))
+        r[0] = rng.normal(0, sigma / np.sqrt(1 - phi ** 2))
+        for j in range(1, len(y)):
+            r[j] = phi * r[j - 1] + rng.normal(0, sigma)
+        simulated[k] = beta0 + beta1 * t + r
+    sim_lower, sim_upper = np.percentile(simulated, [2.5, 97.5], axis=0)
+    ppc_coverage = np.mean((y >= sim_lower) & (y <= sim_upper))
 
-    rhat_df = dataset_to_dataframe(az.rhat(idata), "Rhat")
-    ess_df = dataset_to_dataframe(az.ess(idata), "ESS")
-    rhat_name=output_dir+run_name+"rhat.csv"
-    ## Save in .csv
-    rhat_df.to_csv(
-        rhat_name,
-        index=False
-    )
-    print(rhat_name)
-    print(rhat_df)
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.fill_between(years, sim_lower, sim_upper, alpha=0.3, label="95% of simulated series")
+    ax.plot(years, y, "o-", color="black", label="Observed")
+    ax.set_xlabel("Year")
+    ax.set_ylabel("Temperature (°C)")
+    ax.set_title(f"Posterior predictive check: {ppc_coverage:.0%} of years inside the 95% band")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(output_dir + run_name + "ppc_plot.png")
+    plt.close(fig)
 
-    ess_df.to_csv(
-        output_dir+run_name+"ess.csv",
-        index=False
-    )
-    
-    #### Corner Plot ##############################
-    cornerplot_name=output_dir+run_name+"corener_plot.png"
-    flat_samples = sampler.get_chain(discard=2000, thin=10, flat=True)
+    print(f"{run_name}: trend {trend['Median']:.3f} °C per decade "
+          f"(-{trend['Minus_Error']:.3f} / +{trend['Plus_Error']:.3f}), "
+          f"wide prior {wide_trend:.3f}, max R-hat {max(rhat):.3f}, min ESS {ess.min():.0f}")
 
-    # Convert psi -> phi
-    flat_samples[:, 2] = np.tanh(flat_samples[:, 2])
-
-    # Parameter labels
-    labels = [r"$\beta_0$",
-            r"$\beta_1$",
-            
-            r"$\phi$",
-            r"$\sigma$"]
-
-    # Corner plot
-    fig = corner.corner(
-        flat_samples,
-        labels=labels,
-        show_titles=True,
-        title_fmt=".3f",
-        quantiles=[0.16, 0.5, 0.84],
-        truths=None
-    )
-
-    plt.savefig(cornerplot_name)
+    params = {"n_walkers": N_WALKERS, "n_steps": N_STEPS, "burn_in": BURN_IN, "thin": THIN, "seed": SEED,
+              **{f"prior_sd_{k}": v for k, v in PRIOR_SD.items()},
+              "first_year": int(years[0]), "last_year": int(years[-1]), "n_years": len(years)}
+    metrics = {
+        "trend_C_per_decade": trend["Median"],
+        "trend_minus_error": trend["Minus_Error"],
+        "trend_plus_error": trend["Plus_Error"],
+        "trend_lower_95": trend["Lower_95CI"],
+        "trend_upper_95": trend["Upper_95CI"],
+        "trend_wide_prior": wide_trend,
+        "phi_median": float(np.median(np.tanh(samples[:, 2]))),
+        "rhat_max": max(rhat),
+        "ess_min": float(ess.min()),
+        "acceptance_fraction": float(sampler.acceptance_fraction.mean()),
+        "autocorr_time_max": float(tau.max()),
+        "ppc_coverage_95": float(ppc_coverage),
+    }
+    artifacts = [output_dir + run_name + f for f in ["posterior_values.csv", "rhat.csv", "ess.csv",
+                                                     "prior_sensitivity.csv", "sample_chain_plot.png",
+                                                     "corner_plot.png", "ppc_plot.png"]]
+    return {"name": run_name, "params": params, "metrics": metrics, "artifacts": artifacts}
